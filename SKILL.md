@@ -41,19 +41,19 @@ python3 /path/to/intent-image-pipeline/scripts/text_to_image.py \
 
 - `--model`：默认 `gpt-image-2.5-sunburst`，也可选择 `gpt-image-2.5-flare`、`gpt-image-2` 或所配置接口支持的其他完整模型 ID。
 - `--size`：默认 `auto`，也可用常用尺寸或自定义 `宽x高`。
-- `--quality`：`auto`、`low`、`medium`、`high`，默认 `auto`。
-- `--output-format`：`png`、`jpeg`、`webp`。
+- `--quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`，默认 `auto`；高档位能否使用取决于模型和渠道。
+- `--output-format`：`png`、`jpeg`、`webp`、`svg`、`gif`。
 - `--output-compression`：0-100，仅 `jpeg`/`webp` 有效。
 - `--request-timeout`：默认且最小 120 秒。
-- `--max-retries`：默认 2；失败时指数退避重试。
+- `--max-retries`：默认 2；临时故障时指数退避重试，不重试不可恢复的客户端错误。
 - `--filename-prefix`：输出文件名前缀，默认 `generated`。
 - `--plan-only`：只校验并打印计划，不调用 API。
 
 脚本向 `POST /images/generations` 发送 JSON，将选择的完整模型 ID 原样发送，显式请求 `response_format=b64_json`，并将响应中的 `data[0].b64_json` 解码为图片文件。图片编辑也显式请求相同返回格式。输出默认命名为 `generated_01.png`；重复运行时跳过已存在文件。
 
-## Image 2.5 模型与参数
+## 模型与参数
 
-默认使用 `gpt-image-2.5-sunburst`，可显式选择 `gpt-image-2.5-flare` 或 `gpt-image-2`。脚本不提供 `image2.5` 或 `gpt-image-2.5` 别名。用户只说“image2.5”时使用默认 sunburst 并说明选择；明确指定 flare 或其他模型时保留用户选择，不自动切换模型。
+默认使用 `gpt-image-2.5-sunburst`，可显式选择 `gpt-image-2.6-flare`、`gpt-image-2.6-sunburst` 或其他渠道支持的完整模型 ID。脚本不提供 `image2.5` 或 `gpt-image-2.5` 别名。用户只说“image2.5”时使用默认 sunburst 并说明选择；明确指定 flare 或其他模型时保留用户选择，不自动切换模型。
 
 文生图和图片编辑均默认 `size=auto`、`quality=auto`。用户要求固定尺寸或质量时原样发送参数，失败后参考故障排查，不静默改成 `auto`。`auto` 不保证 4K 或最高质量；确认精确尺寸时以输出图片的实际像素为准。
 
@@ -77,6 +77,12 @@ python3 /path/to/intent-image-pipeline/scripts/image_pipeline.py --job /path/to/
 4. 汇报输出目录、目标总数、已完成数量以及任何失败/缺失的任务。
 5. 如果脚本失败或输出数量少于预期，自行读取 `run.log` 并将可能原因翻译成用户能理解的语言。不要让新手用户自己去看日志。
 
+## 2.6 输出格式
+
+官方 2.6 Sunburst 和 Flare 支持 SVG 与动图 GIF。SVG 仅用于文生图；GIF 可用于文生图和使用静态参考图的图片编辑。两者不传压缩参数；SVG 每次生成一张。本工具使用 API 默认帧数和帧时长。实际分组、上游和模型权限是否支持，以接口验证为准。参考 https://developers.openai.com/api/docs/guides/image-generation 。
+
+脚本检查响应实际格式，格式不符时报错而不保存为错误扩展名。输出 SVG 是可执行内容风险较高的 XML，打开不可信的 SVG 时应使用安全预览方式。
+
 ## 用户配置
 
 脚本从专用生图配置文件或专用生图环境变量中读取凭据。不得读取或复用通用的 Codex/OpenAI 对话密钥（如 `OPENAI_API_KEY`）。不得将密钥硬编码到 skill、job JSON 或脚本中。
@@ -94,6 +100,7 @@ python3 /path/to/intent-image-pipeline/scripts/image_pipeline.py --job /path/to/
 
 ```json
 {
+  "group_name": "my-image-group",
   "api_key": "sk-...",
   "base_url": "https://api.qijixing.fun/v1",
   "default_model": "gpt-image-2.5-sunburst",
@@ -107,6 +114,12 @@ python3 /path/to/intent-image-pipeline/scripts/image_pipeline.py --job /path/to/
 模型、质量和格式：CLI 参数 > job 字段（仅编辑任务）> 用户配置 > 默认值。
 
 凭据和 base URL：CLI 参数 > 专用环境变量（`QIJIXING_IMAGE_API_KEY`、`QIJIXING_IMAGE_BASE_URL`）> 用户配置 > 默认值（`base_url` 默认为 `https://api.qijixing.fun/v1`）。尺寸使用文生图 `--size` 或编辑 job 的 `size`，未指定时为 `auto`。
+
+不同生图分组分别使用配置文件，通过两个脚本的 `--user-config /绝对路径/配置.json` 显式选择；配置里的 `group_name` 仅是用户填写的标签，不会切换服务器分组。确保每个文件里的专用 key 绑定正确分组。旧配置继续可用。CLI 和专用环境变量优先于文件；使用多配置时检查环境变量没有覆盖所选 key 或地址。计划中显示标签、模型和格式，标签并非服务端身份验证。
+
+`gpt-image-adobe-原生-token` 等 `-t` 分组按 token 按量付费，价格较高。配置中设置 `"billing": "token"`，或选择以 `-t` 结尾的模型时，脚本会打印费用提示；助手还应在运行前明确告知用户并让用户了解费用。不要未经用户选择自动切换分组或将普通模型改成 `-t`。价格以服务端当前配置为准，不把官方价格当作该服务实际收费。
+
+安装依赖：`python3 -m pip install -r /path/to/intent-image-pipeline/requirements.txt`。400 等不可重试客户端错误和无效响应会停止任务；限流、网络故障、超时及服务器错误可能重试，超时重试可能产生额外费用。
 
 配置文件不存在时，告知用户应在哪里创建。如果用户在对话中粘贴密钥并要求配置，立即将其写入专用配置文件，然后提醒该密钥已在对话中暴露，建议重新生成并替换配置文件中的值。
 
@@ -139,7 +152,7 @@ python3 /path/to/intent-image-pipeline/scripts/image_pipeline.py --job /path/to/
 
 - 只解码 `data[0].b64_json` 并保存为本地图片；忽略响应中的 `url` 字段，不返回、展示或下载该链接。缺少有效 Base64 数据时任务失败。
 - 不输出原始响应正文或异常中的远端地址。仅汇报 HTTP 状态、失败类别、安全诊断和本地文件路径。
-- 请求固定尺寸时核对图片的实际像素；尺寸不符须明确报告未满足尺寸要求，不自动缩放或把出图成功当作尺寸验证通过。脚本会记录 PNG 实际尺寸及不匹配警告；其他格式需检查保存后的图片。
+- 请求固定尺寸时核对图片的实际像素；尺寸不符须明确报告未满足尺寸要求，不自动缩放或把出图成功当作尺寸验证通过。脚本会记录 PNG、JPEG、WebP、GIF 实际尺寸及不匹配警告；SVG 或无法识别尺寸时需单独检查。
 - 保留原始源文件，不得修改。
 - 批量图生图时，输出放在 `output_dir/<源文件名>/prompt_XX.<格式>` 下。
 - 脚本跳过已存在的输出文件，支持断点续跑。

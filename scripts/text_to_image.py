@@ -19,9 +19,12 @@ from image_pipeline import (
     DEFAULT_MODEL,
     DEFAULT_QUALITY,
     classify_failure,
+    check_output_format,
     decode_image_response,
+    describe_config,
     human_advice,
     load_user_config,
+    non_retryable,
     resolve_runtime_config,
     report_image_size,
     safe_request_error,
@@ -29,8 +32,8 @@ from image_pipeline import (
 )
 
 
-VALID_QUALITIES = {"auto", "low", "medium", "high"}
-VALID_FORMATS = {"png", "jpeg", "webp"}
+VALID_QUALITIES = {"auto", "low", "medium", "high", "xhigh", "max"}
+VALID_FORMATS = {"png", "jpeg", "webp", "svg", "gif"}
 SIZE_RE = re.compile(r"^[1-9]\d*x[1-9]\d*$")
 
 
@@ -48,8 +51,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", help="Override API base URL")
     parser.add_argument("--model", help=f"Image model (default: {DEFAULT_MODEL})")
     parser.add_argument("--size", default="auto", help="auto or WIDTHxHEIGHT")
-    parser.add_argument("--quality", help="auto, low, medium, or high")
-    parser.add_argument("--output-format", help="png, jpeg, or webp")
+    parser.add_argument("--quality", help="auto, low, medium, high, xhigh, or max")
+    parser.add_argument("--output-format", help="png, jpeg, webp, svg, or gif")
     parser.add_argument(
         "--output-compression",
         type=int,
@@ -82,11 +85,11 @@ def validate_args(args: argparse.Namespace, api_key: str, model: str, quality: s
     if args.size != "auto" and not SIZE_RE.fullmatch(args.size):
         raise ValueError("size must be auto or WIDTHxHEIGHT, for example 1024x1024 or 800x600")
     if quality not in VALID_QUALITIES:
-        raise ValueError("quality must be one of: auto, low, medium, high")
+        raise ValueError("quality must be one of: auto, low, medium, high, xhigh, max")
     if output_format not in VALID_FORMATS:
-        raise ValueError("output_format must be one of: png, jpeg, webp")
+        raise ValueError("output_format must be one of: png, jpeg, webp, svg, gif")
     if args.output_compression is not None:
-        if output_format == "png":
+        if output_format not in {"jpeg", "webp"}:
             raise ValueError("output_compression is valid only for jpeg or webp")
         if not 0 <= args.output_compression <= 100:
             raise ValueError("output_compression must be between 0 and 100")
@@ -148,8 +151,8 @@ def generate_one(
                 file=sys.stderr,
                 flush=True,
             )
-            if attempt == max_retries:
-                raise RuntimeError(f"Image generation failed after {max_retries} attempt(s): {message}") from None
+            if attempt == max_retries or non_retryable(exc):
+                raise RuntimeError(f"Image generation failed after {attempt} attempt(s): {message}") from None
             time.sleep(2 ** (attempt - 1))
     raise AssertionError("unreachable")
 
@@ -173,6 +176,7 @@ def main() -> int:
         "output_dir": str(output_dir),
     }
     print(json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
+    print(describe_config(user_config, runtime.model), flush=True)
     if args.plan_only:
         print("[mode] plan-only: no API calls were made", flush=True)
         return 0
@@ -198,6 +202,7 @@ def main() -> int:
             request_timeout=args.request_timeout,
             max_retries=args.max_retries,
         )
+        check_output_format(image_bytes, output_format)
         output_path.write_bytes(image_bytes)
         report_image_size(image_bytes, args.size, lambda message: print(message, flush=True))
         completed.append(output_path)

@@ -7,6 +7,7 @@ import argparse
 import base64
 import binascii
 import json
+import io
 import os
 import platform
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
+from PIL import Image, UnidentifiedImageError
 
 
 DEFAULT_BASE_URL = "https://api.qijixing.fun/v1"
@@ -95,15 +97,53 @@ def safe_request_error(exc: Exception) -> str:
 
 
 def report_image_size(image: bytes, requested_size: str, log) -> None:
-    """Report PNG dimensions without altering the generated image."""
-    if len(image) < 24 or not image.startswith(b"\x89PNG\r\n\x1a\n"):
+    """Report raster dimensions without altering the generated image."""
+    try:
+        with Image.open(io.BytesIO(image)) as opened:
+            width, height = opened.size
+    except (UnidentifiedImageError, OSError):
+        if requested_size != "auto":
+            log("[warning] Could not verify actual dimensions; inspect the output file.")
         return
-    width = int.from_bytes(image[16:20], "big")
-    height = int.from_bytes(image[20:24], "big")
     actual_size = f"{width}x{height}"
     log(f"[image] actual_size={actual_size}")
     if requested_size != "auto" and requested_size != actual_size:
         log(f"[warning] Requested size {requested_size}, received {actual_size}. The saved image does not meet the requested dimensions; no resizing was applied.")
+
+
+def check_output_format(image: bytes, expected: str) -> None:
+    """Reject mismatched responses rather than saving them under a misleading suffix."""
+    if expected == "svg":
+        import xml.etree.ElementTree as ET
+        try:
+            root = ET.fromstring(image)
+        except ET.ParseError:
+            raise ImageResponseError("Image API returned invalid SVG data") from None
+        if root.tag != "{http://www.w3.org/2000/svg}svg":
+            raise ImageResponseError("Image API returned invalid SVG data")
+        return
+    try:
+        with Image.open(io.BytesIO(image)) as opened:
+            actual = (opened.format or "").lower()
+    except (UnidentifiedImageError, OSError):
+        raise ImageResponseError("Image API returned unrecognized image data") from None
+    if actual != expected:
+        raise ImageResponseError(f"Image API returned {actual}, but {expected} was requested")
+
+
+def non_retryable(exc: Exception) -> bool:
+    if isinstance(exc, ImageResponseError):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(exc.response, "status_code", None)
+        return isinstance(status, int) and 400 <= status < 500 and status != 429
+    return False
+
+
+def describe_config(user_config: Dict[str, Any], model: str) -> str:
+    group = user_config.get("group_name") or "未命名配置"
+    warning = "；按量付费、价格较高，请确认费用" if model.endswith("-t") or user_config.get("billing") == "token" else ""
+    return f"配置标签: {group}{warning}"
 
 
 def user_config_path() -> Path:
@@ -274,6 +314,8 @@ def classify_failure(message: str) -> str:
     text = message.lower()
     if "401" in text or "unauthorized" in text or "invalid api key" in text:
         return "api_key"
+    if any(f"HTTP {code}" in message for code in (400, 403, 404, 422)):
+        return "request"
     if "429" in text or "rate limit" in text or "too many requests" in text:
         return "rate_limit"
     if "timeout" in text or "timed out" in text or "read timed out" in text:
@@ -290,6 +332,7 @@ def classify_failure(message: str) -> str:
 def human_advice(category: str) -> str:
     advice = {
         "api_key": f"Image API key looks invalid or missing. Check the dedicated config file or {API_KEY_ENV_VAR}.",
+        "request": "The API rejected the request. Check the selected group, model, parameters, and permissions.",
         "rate_limit": "The image API is rate-limiting requests. Increase request_interval or retry later.",
         "timeout": "The request timed out. Increase request_timeout and rerun the same job.",
         "service": "The image API returned a server error. Rerun the same job; existing outputs will be skipped.",
@@ -343,6 +386,8 @@ def edit_image(
             wait = 2 ** (attempt - 1)
             log(f"    [failed {attempt}/{job.max_retries}] {message}")
             log(f"    [diagnosis] {category}: {human_advice(category)}")
+            if non_retryable(exc):
+                raise RuntimeError(f"Non-retryable image request failure: {message}") from None
             if attempt < job.max_retries:
                 log(f"    waiting {wait}s before retry")
                 time.sleep(wait)
@@ -364,6 +409,7 @@ def run_tasks(
         log(f"[round {round_num}] [{i}/{len(pending)}] {img_path.name} prompt_{p_idx:02d}: {preview}")
         img_bytes = edit_image(img_path, prompt, runtime, job, log, failures)
         if img_bytes:
+            check_output_format(img_bytes, job.output_format)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(img_bytes)
             report_image_size(img_bytes, job.size, log)
@@ -390,8 +436,8 @@ def validate(runtime: RuntimeConfig, job: JobConfig) -> None:
         raise ValueError("No prompts configured")
     if not job.model.strip():
         raise ValueError("model must be a non-empty model ID supported by the configured image API")
-    if job.output_format not in {"png", "jpeg", "webp"}:
-        raise ValueError("output_format must be one of: png, jpeg, webp")
+    if job.output_format not in {"png", "jpeg", "webp", "gif"}:
+        raise ValueError("editing output_format must be one of: png, jpeg, webp, gif; SVG is generation-only")
 
 
 def summarize_failures(failures: List[Failure], log) -> None:
@@ -448,6 +494,7 @@ def main() -> int:
     log(f"input images: {len(images)}, prompts: {len(job.prompts)}, target outputs: {total}")
     log("endpoint: /images/edits")
     log(f"model: {job.model}, size: {job.size}, quality: {job.quality}")
+    log(describe_config(user_config, job.model))
     log(f"output_dir: {job.output_dir}")
     log(f"log_path: {log_path}")
     if args.plan_only:

@@ -18,6 +18,13 @@ npx codex skills install https://github.com/somethingforheheda/intent-image-pipe
 
 ## Setup
 
+Install dependencies in a virtual environment:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
 Create a config file at `~/.config/qijixing-image/config.json`:
 
 ```json
@@ -29,6 +36,28 @@ Create a config file at `~/.config/qijixing-image/config.json`:
   "default_format": "png"
 }
 ```
+
+## Multiple image groups
+
+Use a separate configuration file per group and select it explicitly with
+`--user-config /absolute/path/group.json` on either script. Add `group_name` as a
+human-readable label and use a dedicated API key bound to that group. The label
+itself does not select or verify the server group. CLI and dedicated environment
+variables override the file, so check those variables when switching groups.
+Existing single-config setups still work.
+
+For example, run `python scripts/text_to_image.py --user-config
+/absolute/path/adobe-token.json --prompt "a cat" --output-dir /path/to/output
+--plan-only` to inspect the selected label, model and cost warning without making
+an API request. Remove `--plan-only` to generate. A token profile can contain
+`"group_name": "Adobe token"`, `"billing": "token"`, and
+`"default_model": "gpt-image-2.6-sunburst-t"`, alongside its dedicated
+`api_key` and `base_url`.
+
+The Adobe native token group and its `-t` models are usage-based and relatively
+expensive. Set `"billing": "token"` in that profile: the script prints a cost
+warning for this setting or a `-t` model. Tell users about the higher cost before
+running; actual rates are set by the service. Never switch groups automatically.
 
 ## Image models
 
@@ -45,6 +74,13 @@ them. Existing configurations that explicitly select `gpt-image-2` keep using it
 Size and quality default to `auto`. Explicit sizes and quality settings are
 preserved. `auto` does not guarantee a particular resolution or maximum quality;
 verify exact dimensions from the output image.
+
+GPT Image 2.6 Flare and Sunburst can be selected by their complete model IDs.
+The official API supports SVG for generation and animated GIF for generation
+and edits with still reference images; availability on a proxy or group must be
+verified separately. SVG and GIF do not accept output compression. The scripts
+check the returned format before saving and report raster dimensions. GIF frame
+settings use API defaults. See the [official image generation guide](https://developers.openai.com/api/docs/guides/image-generation).
 
 ## Usage
 
@@ -68,7 +104,7 @@ python3 scripts/text_to_image.py \
 ```
 
 The script calls `POST /images/generations` with `response_format=b64_json`, waits at least 120 seconds per
-request, retries transient failures, and decodes `data[0].b64_json` to an image.
+request, retries transient failures (a timeout retry may incur additional charges), and decodes `data[0].b64_json` to an image.
 Both scripts ignore response `url` fields and save only decoded image data to
 local files. URL-only responses fail without returning or downloading the link.
 Errors and logs omit remote addresses and raw response bodies.

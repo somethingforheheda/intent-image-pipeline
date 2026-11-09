@@ -63,9 +63,10 @@ class ImageResponsePrivacyTests(unittest.TestCase):
                 with mock.patch.object(image_pipeline.requests, "post", return_value=response), mock.patch.object(image_pipeline.requests, "get") as get, contextlib.redirect_stderr(stderr):
                     with self.assertRaises(RuntimeError) as caught:
                         self.generate()
-                    self.assertIsNone(self.edit(logs, failures))
+                    with self.assertRaises(RuntimeError) as edit_error:
+                        self.edit(logs, failures)
                 get.assert_not_called()
-                output = stderr.getvalue() + str(caught.exception) + str(logs) + str(failures)
+                output = stderr.getvalue() + str(caught.exception) + str(edit_error.exception) + str(logs) + str(failures)
                 self.assertNotIn(REMOTE_IMAGE_URL, output)
                 self.assertNotIn("private-origin.invalid", output)
                 self.assertTrue(failures)
