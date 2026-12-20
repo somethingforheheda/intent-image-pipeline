@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
+import gemini_image as gemini
 
 from image_pipeline import (
     API_KEY_ENV_VAR,
@@ -20,6 +21,7 @@ from image_pipeline import (
     DEFAULT_QUALITY,
     classify_failure,
     check_output_format,
+    check_profile,
     decode_image_response,
     describe_config,
     human_advice,
@@ -52,7 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", help=f"Image model (default: {DEFAULT_MODEL})")
     parser.add_argument("--size", default="auto", help="auto or WIDTHxHEIGHT")
     parser.add_argument("--quality", help="auto, low, medium, high, xhigh, or max")
-    parser.add_argument("--output-format", help="png, jpeg, webp, svg, or gif")
+    parser.add_argument("--output-format", help="png, jpeg, webp, svg, gif or Gemini auto")
     parser.add_argument(
         "--output-compression",
         type=int,
@@ -71,11 +73,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Validate and print the request plan without calling the API",
     )
+    parser.add_argument("--image-size", choices=gemini.TIERS, help="Gemini resolution tier")
+    parser.add_argument("--aspect-ratio", choices=gemini.RATIOS, help="Gemini aspect ratio")
     return parser.parse_args()
 
 
 def validate_args(args: argparse.Namespace, api_key: str, model: str, quality: str, output_format: str) -> None:
-    if not api_key:
+    if not api_key and not (getattr(args, "plan_only", False) and gemini.is_gemini(model)):
         raise ValueError(
             f"Missing image-generation API key. Create {user_config_path()} with an api_key field, "
             f"or set {API_KEY_ENV_VAR}."
@@ -86,7 +90,12 @@ def validate_args(args: argparse.Namespace, api_key: str, model: str, quality: s
         raise ValueError("size must be auto or WIDTHxHEIGHT, for example 1024x1024 or 800x600")
     if quality not in VALID_QUALITIES:
         raise ValueError("quality must be one of: auto, low, medium, high, xhigh, max")
-    if output_format not in VALID_FORMATS:
+    tier, ratio = getattr(args, "image_size", None), getattr(args, "aspect_ratio", None)
+    if gemini.is_gemini(model):
+        gemini.image_config(args.size, quality, output_format, args.output_compression, tier, ratio)
+    elif tier or ratio:
+        raise ValueError("image_size and aspect_ratio require Gemini")
+    elif output_format not in VALID_FORMATS:
         raise ValueError("output_format must be one of: png, jpeg, webp, svg, gif")
     if args.output_compression is not None:
         if output_format not in {"jpeg", "webp"}:
@@ -117,6 +126,8 @@ def generate_one(
     output_compression: Optional[int],
     request_timeout: int,
     max_retries: int,
+    image_size: Optional[str] = None,
+    aspect_ratio: Optional[str] = None,
 ) -> bytes:
     body: Dict[str, Any] = {
         "model": model,
@@ -132,6 +143,12 @@ def generate_one(
 
     for attempt in range(1, max_retries + 1):
         try:
+            if gemini.is_gemini(model):
+                return gemini.request_image(
+                    base_url=base_url, api_key=api_key, model=model, prompt=prompt,
+                    timeout=request_timeout, config=gemini.image_config(
+                        size, quality, output_format, output_compression, image_size, aspect_ratio),
+                )
             response = requests.post(
                 f"{base_url.rstrip('/')}/images/generations",
                 headers={
@@ -163,6 +180,7 @@ def main() -> int:
     runtime = resolve_runtime_config(args, user_config)
     quality = args.quality or runtime.quality or DEFAULT_QUALITY
     output_format = args.output_format or runtime.output_format or DEFAULT_FORMAT
+    check_profile(args, user_config, runtime.model)
     validate_args(args, runtime.api_key, runtime.model, quality, output_format)
 
     output_dir = args.output_dir.expanduser().resolve()
@@ -175,6 +193,10 @@ def main() -> int:
         "output_format": output_format,
         "output_dir": str(output_dir),
     }
+    if gemini.is_gemini(runtime.model):
+        plan.update(endpoint=gemini.endpoint(runtime.base_url, runtime.model),
+                    image_config=gemini.image_config(args.size, quality, output_format,
+                                                     args.output_compression, args.image_size, args.aspect_ratio))
     print(json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
     print(describe_config(user_config, runtime.model), flush=True)
     if args.plan_only:
@@ -186,6 +208,7 @@ def main() -> int:
     completed: List[Path] = []
     for index, prompt in enumerate(args.prompt, start=1):
         output_path = output_dir / f"{args.filename_prefix}_{index:02d}.{suffix}"
+        output_path = gemini.output_path(output_path)
         if output_path.exists():
             print(f"[skip] already exists: {output_path}", flush=True)
             completed.append(output_path)
@@ -201,8 +224,12 @@ def main() -> int:
             output_compression=args.output_compression,
             request_timeout=args.request_timeout,
             max_retries=args.max_retries,
+            image_size=args.image_size,
+            aspect_ratio=args.aspect_ratio,
         )
-        check_output_format(image_bytes, output_format)
+        output_path = gemini.output_path(output_path, image_bytes)
+        if output_format != "auto":
+            check_output_format(image_bytes, output_format)
         output_path.write_bytes(image_bytes)
         report_image_size(image_bytes, args.size, lambda message: print(message, flush=True))
         completed.append(output_path)

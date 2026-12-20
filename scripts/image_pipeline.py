@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
+import gemini_image as gemini
+from gemini_image import ImageResponseError
 from PIL import Image, UnidentifiedImageError
 
 
@@ -38,6 +40,7 @@ class RuntimeConfig:
     model: str
     quality: str
     output_format: str
+    explicit_format: bool = True
 
 
 @dataclass(frozen=True)
@@ -54,14 +57,12 @@ class JobConfig:
     max_rounds: int
     request_interval: float
     recursive: bool
+    image_size: Optional[str] = None
+    aspect_ratio: Optional[str] = None
 
 
 Task = Tuple[Path, str, int, Path]
 Failure = Dict[str, str]
-
-
-class ImageResponseError(ValueError):
-    """A response error that never includes raw payloads or remote URLs."""
 
 
 def decode_image_response(response: requests.Response) -> bytes:
@@ -173,6 +174,22 @@ def load_user_config(path: Optional[Path]) -> Dict[str, Any]:
     return load_json(config_path)
 
 
+def check_profile(args, config, model):
+    if not gemini.is_gemini(model):
+        return
+    if not (args.api_key or os.environ.get(API_KEY_ENV_VAR) or str(config.get("api_key") or "").strip()):
+        if args.plan_only:
+            return
+        path = args.user_config or user_config_path().with_name("gemini-image.json")
+        raise ValueError(f"Missing gemini-image API key. Configure api_key in {path} and select it with --user-config.")
+    # Do not silently reuse the default GPT credential when only --model changes.
+    if not (args.api_key or os.environ.get(API_KEY_ENV_VAR) or
+            config.get("group_name") == "gemini-image" or
+            gemini.is_gemini(str(config.get("default_model", "")))):
+        raise ValueError("Select a dedicated gemini-image profile with --user-config "
+                         "(~/.config/qijixing-image/gemini-image.json)")
+
+
 def resolve_runtime_config(args: argparse.Namespace, user_config: Dict[str, Any]) -> RuntimeConfig:
     api_key = (
         args.api_key
@@ -188,7 +205,8 @@ def resolve_runtime_config(args: argparse.Namespace, user_config: Dict[str, Any]
     )
     model = args.model or user_config.get("default_model") or DEFAULT_MODEL
     quality = args.quality or user_config.get("default_quality") or DEFAULT_QUALITY
-    output_format = args.output_format or user_config.get("default_format") or DEFAULT_FORMAT
+    default_format = "auto" if gemini.is_gemini(model) else DEFAULT_FORMAT
+    output_format = args.output_format or user_config.get("default_format") or default_format
 
     return RuntimeConfig(
         api_key=str(api_key),
@@ -196,6 +214,7 @@ def resolve_runtime_config(args: argparse.Namespace, user_config: Dict[str, Any]
         model=str(model),
         quality=str(quality),
         output_format=str(output_format),
+        explicit_format=bool(args.output_format or user_config.get("default_format")),
     )
 
 
@@ -226,19 +245,23 @@ def load_job_config(
     if not isinstance(output_dir_raw, str) or not output_dir_raw.strip():
         raise ValueError("job.output_dir must be a non-empty string")
 
+    model = str(getattr(overrides, "model", None) or raw.get("model") or runtime.model)
+    fallback_format = runtime.output_format if runtime.explicit_format else ("auto" if gemini.is_gemini(model) else DEFAULT_FORMAT)
     job = JobConfig(
         input_dir=resolve_path(input_dir_raw, base_dir),
         output_dir=resolve_path(output_dir_raw, base_dir),
         prompts=[p.strip() for p in prompts],
         size=str(raw.get("size") or DEFAULT_SIZE),
         quality=str(getattr(overrides, "quality", None) or raw.get("quality") or runtime.quality),
-        output_format=str(getattr(overrides, "output_format", None) or raw.get("output_format") or runtime.output_format),
-        model=str(getattr(overrides, "model", None) or raw.get("model") or runtime.model),
+        output_format=str(getattr(overrides, "output_format", None) or raw.get("output_format") or fallback_format),
+        model=model,
         request_timeout=int(raw.get("request_timeout") or 300),
         max_retries=int(raw.get("max_retries") or 2),
         max_rounds=int(raw.get("max_rounds") or 5),
         request_interval=float(raw.get("request_interval") or 1),
         recursive=bool(raw.get("recursive") or False),
+        image_size=getattr(overrides, "image_size", None) or raw.get("image_size"),
+        aspect_ratio=getattr(overrides, "aspect_ratio", None) or raw.get("aspect_ratio"),
     )
 
     if smoke_test:
@@ -255,6 +278,8 @@ def load_job_config(
             max_rounds=1,
             request_interval=job.request_interval,
             recursive=job.recursive,
+            image_size=job.image_size,
+            aspect_ratio=job.aspect_ratio,
         )
     return job
 
@@ -298,7 +323,7 @@ def build_all_tasks(job: JobConfig, image_paths: List[Path]) -> List[Task]:
 
 
 def filter_pending(tasks: List[Task]) -> List[Task]:
-    return [task for task in tasks if not task[3].exists()]
+    return [task for task in tasks if not gemini.output_path(task[3]).exists()]
 
 
 def mime_for_path(path: Path) -> str:
@@ -355,6 +380,13 @@ def edit_image(
     for attempt in range(1, job.max_retries + 1):
         try:
             log(f"    [request] timeout={job.request_timeout}s")
+            if gemini.is_gemini(job.model):
+                return gemini.request_image(
+                    base_url=runtime.base_url, api_key=runtime.api_key, model=job.model,
+                    prompt=prompt, source=image_path, timeout=job.request_timeout,
+                    config=gemini.image_config(job.size, job.quality, job.output_format,
+                                               tier=job.image_size, ratio=job.aspect_ratio),
+                )
             with image_path.open("rb") as img_file:
                 response = requests.post(
                     f"{runtime.base_url}/images/edits",
@@ -409,7 +441,9 @@ def run_tasks(
         log(f"[round {round_num}] [{i}/{len(pending)}] {img_path.name} prompt_{p_idx:02d}: {preview}")
         img_bytes = edit_image(img_path, prompt, runtime, job, log, failures)
         if img_bytes:
-            check_output_format(img_bytes, job.output_format)
+            out_path = gemini.output_path(out_path, img_bytes)
+            if job.output_format != "auto":
+                check_output_format(img_bytes, job.output_format)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(img_bytes)
             report_image_size(img_bytes, job.size, log)
@@ -424,8 +458,8 @@ def run_tasks(
     return done, failed
 
 
-def validate(runtime: RuntimeConfig, job: JobConfig) -> None:
-    if not runtime.api_key:
+def validate(runtime: RuntimeConfig, job: JobConfig, plan_only=False) -> None:
+    if not runtime.api_key and not (plan_only and gemini.is_gemini(job.model)):
         raise ValueError(
             f"Missing image-generation API key. Create {user_config_path()} with an api_key field, "
             f"or set {API_KEY_ENV_VAR}. Do not use a general Codex/OpenAI chat key for this workflow."
@@ -436,6 +470,12 @@ def validate(runtime: RuntimeConfig, job: JobConfig) -> None:
         raise ValueError("No prompts configured")
     if not job.model.strip():
         raise ValueError("model must be a non-empty model ID supported by the configured image API")
+    if gemini.is_gemini(job.model):
+        gemini.endpoint(runtime.base_url, job.model)
+        gemini.image_config(job.size, job.quality, job.output_format, tier=job.image_size, ratio=job.aspect_ratio)
+        return
+    if getattr(job, "image_size", None) or getattr(job, "aspect_ratio", None):
+        raise ValueError("image_size and aspect_ratio require Gemini")
     if job.output_format not in {"png", "jpeg", "webp", "gif"}:
         raise ValueError("editing output_format must be one of: png, jpeg, webp, gif; SVG is generation-only")
 
@@ -469,6 +509,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-format", help="Override output format")
     parser.add_argument("--smoke-test", action="store_true", help="Run only the first image and first prompt")
     parser.add_argument("--plan-only", action="store_true", help="Validate config and print the task plan without API calls")
+    parser.add_argument("--image-size", choices=gemini.TIERS, help="Gemini resolution tier")
+    parser.add_argument("--aspect-ratio", choices=gemini.RATIOS, help="Gemini aspect ratio")
     return parser.parse_args()
 
 
@@ -477,7 +519,8 @@ def main() -> int:
     user_config = load_user_config(args.user_config)
     runtime = resolve_runtime_config(args, user_config)
     job = load_job_config(args.job, runtime, args.smoke_test, overrides=args)
-    validate(runtime, job)
+    check_profile(args, user_config, job.model)
+    validate(runtime, job, args.plan_only)
     log, log_path = make_logger(job.output_dir)
 
     images = collect_images(job.input_dir, job.recursive)
@@ -492,7 +535,11 @@ def main() -> int:
     total = len(all_tasks)
     completed = total - len(filter_pending(all_tasks))
     log(f"input images: {len(images)}, prompts: {len(job.prompts)}, target outputs: {total}")
-    log("endpoint: /images/edits")
+    if gemini.is_gemini(job.model):
+        log("endpoint: " + gemini.endpoint(runtime.base_url, job.model))
+        log(f"image_size: {job.image_size or 'auto'}, aspect_ratio: {job.aspect_ratio or 'auto'}")
+    else:
+        log("endpoint: /images/edits")
     log(f"model: {job.model}, size: {job.size}, quality: {job.quality}")
     log(describe_config(user_config, job.model))
     log(f"output_dir: {job.output_dir}")

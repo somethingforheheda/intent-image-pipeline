@@ -59,6 +59,19 @@ expensive. Set `"billing": "token"` in that profile: the script prints a cost
 warning for this setting or a `-t` model. Tell users about the higher cost before
 running; actual rates are set by the service. Never switch groups automatically.
 
+## Gemini via Qijixing
+
+Copy `references/gemini-image.example.json` to `~/.config/qijixing-image/gemini-image.json`
+and supply a dedicated key for the `gemini-image` group. Select that file on
+either script with `--user-config`. The GPT profile stays separate.
+
+Both scripts send Gemini models only to the Qijixing HTTPS endpoint
+`/v1beta/models/{model}:generateContent`. Redirects are disabled. Use
+`--image-size 2K --aspect-ratio 16:9` with automatic size, or use the job
+fields `image_size` and `aspect_ratio`. The Gemini profile uses automatic
+output format so JPEG, PNG and WebP files keep their native encoding.
+Only embedded image bytes are accepted. See SKILL.md for the supported options.
+
 ## Image models
 
 The default is `gpt-image-2.5-sunburst`. Select
@@ -103,7 +116,7 @@ python3 scripts/text_to_image.py \
   --quality auto
 ```
 
-The script calls `POST /images/generations` with `response_format=b64_json`, waits at least 120 seconds per
+For OpenAI-compatible models, the script calls `POST /images/generations` with `response_format=b64_json`, waits at least 120 seconds per
 request, retries transient failures (a timeout retry may incur additional charges), and decodes `data[0].b64_json` to an image.
 Both scripts ignore response `url` fields and save only decoded image data to
 local files. URL-only responses fail without returning or downloading the link.

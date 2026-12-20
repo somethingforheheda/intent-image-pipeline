@@ -1,0 +1,8 @@
+{
+  "group_name": "gemini-image",
+  "api_key": "",
+  "base_url": "https://api.qijixing.fun/v1beta",
+  "default_model": "gemini-nano-banana-3",
+  "default_quality": "auto",
+  "default_format": "auto"
+}

@@ -24,6 +24,24 @@ description: 自然语言图像生成与编辑工作流自动化。当用户要�
 3. 需要特定领域的提示词约束、风格变体或主体保留语言时，读取 `references/prompt-recipes.md`。
 4. 如果任务不包含输入图片，执行“文生图”；如果包含输入图片，继续执行“图生图/图片编辑”。
 
+## 奇迹星 Gemini 生图
+
+用户指定 Gemini 生图或 Nano Banana 时，使用专属配置 `--user-config ~/.config/qijixing-image/gemini-image.json`。Windows 使用同名文件，放在默认生图配置目录。示例见 `references/gemini-image.example.json`。需要绑定 `gemini-image` 分组的专用密钥。保留 GPT 默认配置。运行前检查专用环境变量是否覆盖了配置。缺密钥时只可使用 `--plan-only`。不要从其他分组或对话配置借用密钥。
+
+两个脚本按完整模型 ID 选择接口。Gemini 只向奇迹星发送 `POST https://api.qijixing.fun/v1beta/models/{model}:generateContent`，不跟随重定向。配置地址可用站点根地址、`/v1` 或 `/v1beta`。生成和编辑共用此接口，参考图使用内嵌数据。支持 `gemini-nano-banana-3`、`gemini-nano-banana-2.1`、`gemini-3.1-flash-image-preview`、`gemini-3-pro-image-preview`。保留用户指定的模型。示例配置默认 Nano Banana 3。实际扣费由服务器决定。
+
+```bash
+python3 scripts/text_to_image.py \
+  --user-config ~/.config/qijixing-image/gemini-image.json \
+  --prompt "海边的白色灯塔，水彩画" --output-dir /absolute/path/to/output \
+  --model gemini-nano-banana-3 --image-size 2K --aspect-ratio 16:9 --plan-only
+```
+
+- 未指定尺寸时沿用 `size=auto`。用户指定分辨率档位或比例时，用 `--image-size 1K|2K|4K` 和 `--aspect-ratio`。编辑 job 对应 `image_size`、`aspect_ratio`。比例可选 1:1、3:2、2:3、4:3、3:4、4:5、5:4、16:9、9:16、21:9。
+- 指定固定像素时，只支持单独传 `1024x1024`、`2048x2048`、`4096x4096`。其他固定尺寸会在发请求前报错。分辨率档位无法保证精确像素，核对实际输出尺寸。
+- 质量只支持 `auto`。不传压缩参数。输出格式推荐 `auto`，按实际数据保存为 JPG、PNG 或 WebP。显式格式用于校验，格式不符时停止，不做本地转码。
+- 只取首张非思考过程图片。优先读取 `inlineData` 或 `inline_data`，也接受 Markdown 文本中内嵌的 Base64 图片。禁止下载远端图片或输出原始响应。编辑先用 `--smoke-test`，再用同一配置执行完整任务。
+
 ## 文生图
 
 调用脚本时至少提供一条 `--prompt` 和输出目录。每重复一次 `--prompt` 发起一次 `n=1` 请求，生成一张图片。
@@ -42,14 +60,14 @@ python3 /path/to/intent-image-pipeline/scripts/text_to_image.py \
 - `--model`：默认 `gpt-image-2.5-sunburst`，也可选择 `gpt-image-2.5-flare`、`gpt-image-2` 或所配置接口支持的其他完整模型 ID。
 - `--size`：默认 `auto`，也可用常用尺寸或自定义 `宽x高`。
 - `--quality`：`auto`、`low`、`medium`、`high`、`xhigh`、`max`，默认 `auto`；高档位能否使用取决于模型和渠道。
-- `--output-format`：`png`、`jpeg`、`webp`、`svg`、`gif`。
+- `--output-format`：GPT 支持 `png`、`jpeg`、`webp`、`svg`、`gif`。Gemini 见上文。
 - `--output-compression`：0-100，仅 `jpeg`/`webp` 有效。
 - `--request-timeout`：默认且最小 120 秒。
 - `--max-retries`：默认 2；临时故障时指数退避重试，不重试不可恢复的客户端错误。
 - `--filename-prefix`：输出文件名前缀，默认 `generated`。
 - `--plan-only`：只校验并打印计划，不调用 API。
 
-脚本向 `POST /images/generations` 发送 JSON，将选择的完整模型 ID 原样发送，显式请求 `response_format=b64_json`，并将响应中的 `data[0].b64_json` 解码为图片文件。图片编辑也显式请求相同返回格式。输出默认命名为 `generated_01.png`；重复运行时跳过已存在文件。
+GPT 等 OpenAI 兼容模型向 `POST /images/generations` 发送 JSON，将选择的完整模型 ID 原样发送，显式请求 `response_format=b64_json`，并将响应中的 `data[0].b64_json` 解码为图片文件。这类模型的图片编辑也显式请求相同返回格式。输出默认命名为 `generated_01.png`；重复运行时跳过已存在文件。
 
 ## 模型与参数
 
@@ -150,7 +168,7 @@ python3 /path/to/intent-image-pipeline/scripts/image_pipeline.py --job /path/to/
 
 ## 输出规则
 
-- 只解码 `data[0].b64_json` 并保存为本地图片；忽略响应中的 `url` 字段，不返回、展示或下载该链接。缺少有效 Base64 数据时任务失败。
+- OpenAI 兼容接口只解码 `data[0].b64_json`，Gemini 按上文读取内嵌图片。保存为本地图片；忽略响应中的 `url` 字段，不返回、展示或下载该链接。缺少有效 Base64 数据时任务失败。
 - 不输出原始响应正文或异常中的远端地址。仅汇报 HTTP 状态、失败类别、安全诊断和本地文件路径。
 - 请求固定尺寸时核对图片的实际像素；尺寸不符须明确报告未满足尺寸要求，不自动缩放或把出图成功当作尺寸验证通过。脚本会记录 PNG、JPEG、WebP、GIF 实际尺寸及不匹配警告；SVG 或无法识别尺寸时需单独检查。
 - 保留原始源文件，不得修改。
